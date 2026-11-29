@@ -168,6 +168,30 @@ pub struct ExtractArgs {
     pub limit: usize,
 }
 
+#[derive(Args)]
+pub struct RepairArgs {
+    /// Catalog content directory (default: ask; same resolution as `import`).
+    #[arg(long)]
+    pub content: Option<String>,
+
+    /// TMDB v3 API key (query param); or set TMDB_API_KEY.
+    #[arg(long, env = "TMDB_API_KEY")]
+    pub tmdb_key: Option<String>,
+
+    /// TMDB v4 read token (Bearer); or set TMDB_READ_TOKEN.
+    #[arg(long, env = "TMDB_READ_TOKEN")]
+    pub tmdb_token: Option<String>,
+
+    /// Search/metadata language.
+    #[arg(long, default_value = "es-ES")]
+    pub lang: String,
+
+    /// Apply confident remaps (rewrite the id, and the media type when the match
+    /// is of the other kind). Without it, repair only reports.
+    #[arg(long)]
+    pub fix: bool,
+}
+
 /// `extract`: group a Rucio DB into works and write a links file (offline, no
 /// TMDB). Reuses the import pipeline via its internal `export` path.
 pub fn run_extract(args: ExtractArgs) -> Result<()> {
@@ -192,6 +216,276 @@ pub fn run_extract(args: ExtractArgs) -> Result<()> {
         report: None,
         report_format: ReportFormat::Txt,
     })
+}
+
+// --------------------------------------------------------------------------- //
+// repair: find entries whose TMDB id is dead (404) and remap them
+// --------------------------------------------------------------------------- //
+
+/// Whether a TMDB id still resolves.
+enum IdState {
+    Alive,
+    Dead,
+    /// Could not decide (network error, rate limit, 5xx): leave it untouched.
+    Transient(String),
+}
+
+/// GET the TMDB detail endpoint only to classify an id. Uses the same credential
+/// as the search, so a `--tmdb-token` flag works without the env var too.
+fn probe_id(media_type: &str, id: u64, token: &Option<String>, key: &Option<String>, lang: &str) -> IdState {
+    let mut url = format!("https://api.themoviedb.org/3/{media_type}/{id}?language={lang}");
+    let req = if let Some(t) = token {
+        minreq::get(&url).with_header("Authorization", format!("Bearer {t}"))
+    } else if let Some(k) = key {
+        url.push_str(&format!("&api_key={}", pct_encode(k)));
+        minreq::get(&url)
+    } else {
+        return IdState::Transient("no credential".into());
+    };
+    match req.send() {
+        Ok(r) if r.status_code == 200 => IdState::Alive,
+        Ok(r) if r.status_code == 404 => IdState::Dead,
+        Ok(r) => IdState::Transient(format!("HTTP {}", r.status_code)),
+        Err(e) => IdState::Transient(e.to_string()),
+    }
+}
+
+/// Read `type` and `id` from a content ficha.
+fn ficha_type_id(path: &Path) -> Result<(String, u64)> {
+    let v: toml::Value =
+        toml::from_str(&fs::read_to_string(path)?).with_context(|| format!("parsing {}", path.display()))?;
+    let mt = v
+        .get("type")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| anyhow::anyhow!("{}: no type field", path.display()))?;
+    let id = v
+        .get("id")
+        .and_then(|i| i.as_integer())
+        .ok_or_else(|| anyhow::anyhow!("{}: no id field", path.display()))?;
+    Ok((mt.to_string(), id as u64))
+}
+
+/// First link filename in a ficha (top-level `links` or the first release's),
+/// percent-decoded. The title is derived from it.
+fn first_link_name(path: &Path) -> Option<String> {
+    let v: toml::Value = toml::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    fn first_link(v: &toml::Value) -> Option<String> {
+        v.get("links")
+            .and_then(|l| l.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string())
+    }
+    if let Some(l) = first_link(&v) {
+        return Some(link_name(&l));
+    }
+    for r in v.get("releases").and_then(|r| r.as_array())?.iter() {
+        if let Some(l) = first_link(r) {
+            return Some(link_name(&l));
+        }
+    }
+    None
+}
+
+/// Print a resolution's ranked candidates; the top one is tagged when confident.
+fn print_candidates(media_type: &str, res: &Resolution) {
+    if res.candidates.is_empty() {
+        println!("      {}", dim(&format!("no candidates ({})", res.reason)));
+        return;
+    }
+    for (i, c) in res.candidates.iter().enumerate() {
+        let year = if c.year.is_empty() { "—" } else { &c.year };
+        let tag = if i == 0 && res.confident {
+            green("  ← remap")
+        } else {
+            String::new()
+        };
+        println!(
+            "      {media_type}-{} — {} ({year})  {}{tag}",
+            c.id,
+            c.title,
+            dim(&format!("sim {:.2}", c.sim))
+        );
+    }
+}
+
+/// Rewrite a ficha's id (and media type, when it changes), moving the file to
+/// `<new_type>-<new_id>.toml` so the filename keeps matching the id. Fails
+/// instead of clobbering an existing entry.
+fn apply_remap(path: &Path, new_type: &str, new_id: u64) -> Result<PathBuf> {
+    let mut text = fs::read_to_string(path)?;
+    let id_re = Regex::new(r"(?m)^(\s*id\s*=\s*)\d+").unwrap();
+    if !id_re.is_match(&text) {
+        bail!("no id line to rewrite");
+    }
+    text = id_re.replace(&text, |c: &regex::Captures| format!("{}{new_id}", &c[1])).into_owned();
+    let type_re = Regex::new(r#"(?m)^(\s*type\s*=\s*)"[^"]*""#).unwrap();
+    text = type_re.replace(&text, |c: &regex::Captures| format!("{}\"{new_type}\"", &c[1])).into_owned();
+
+    // content/<subdir>/<file>.toml → the content root is two levels up.
+    let content_root = path
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| anyhow::anyhow!("unexpected content layout for {}", path.display()))?;
+    let target = content_root.join(subdir(new_type)).join(format!("{new_type}-{new_id}.toml"));
+    if target != path && target.exists() {
+        bail!(format!("{} already exists", target.display()));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, &text)?;
+    if target != path {
+        fs::rename(path, &target)?;
+    }
+    Ok(target)
+}
+
+pub fn run_repair(args: RepairArgs) -> Result<()> {
+    let content_dir = resolve_content(&args.content)?;
+    if args.tmdb_token.is_none() && args.tmdb_key.is_none() {
+        bail!(red(
+            "error: no TMDB credential. Set TMDB_READ_TOKEN (v4) or TMDB_API_KEY (v3),\n       or pass --tmdb-token/--tmdb-key."
+        ));
+    }
+    let cache_dir = content_dir.parent().unwrap_or(Path::new(".")).join("cache");
+    let mut tmdb = Tmdb::new(
+        args.tmdb_key.clone(),
+        args.tmdb_token.clone(),
+        args.lang.clone(),
+        cache_dir.join("search"),
+    );
+
+    // Only an entry without a cached payload can be dead: a cached one resolved
+    // fine. After a full `generate` this set is exactly the dead ids, so repair
+    // touches TMDB for a handful, not the whole catalog.
+    let mut uncached: Vec<(PathBuf, String, u64)> = Vec::new();
+    for path in crate::collect_toml(&content_dir) {
+        let (mt, id) = match ficha_type_id(&path) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("  {} {e}", red("!"));
+                continue;
+            }
+        };
+        let cache_file = cache_dir.join(subdir(&mt)).join(format!("{mt}-{id}.json"));
+        if !cache_file.exists() {
+            uncached.push((path, mt, id));
+        }
+    }
+    if uncached.is_empty() {
+        println!("{}", green("Every entry has a cached TMDB payload; nothing to repair."));
+        return Ok(());
+    }
+    println!(
+        "Probing {} uncached {} against TMDB…\n",
+        bold(&uncached.len().to_string()),
+        if uncached.len() == 1 { "entry" } else { "entries" }
+    );
+
+    let mut fixed = 0usize;
+    let mut remappable = 0usize;
+    let mut manual = 0usize;
+    for (path, mt, id) in &uncached {
+        match probe_id(mt, *id, &args.tmdb_token, &args.tmdb_key, &args.lang) {
+            IdState::Alive => {
+                println!("  {} {mt}-{id}: alive on TMDB, only uncached — run `generate`.", green("○"));
+                continue;
+            }
+            IdState::Transient(why) => {
+                println!("  {} {mt}-{id}: could not check ({why}); try again later.", yellow("?"));
+                manual += 1;
+                continue;
+            }
+            IdState::Dead => {}
+        }
+
+        let name = first_link_name(path);
+        let title = name.as_deref().map(title_from_filename).unwrap_or_default();
+        let year = name.as_deref().and_then(|n| YEAR_RE.captures(n).map(|c| c[1].to_string()));
+        let shown = format!(
+            "\"{title}\"{}",
+            year.as_ref().map(|y| format!(" ({y})")).unwrap_or_default()
+        );
+        println!("  {} {mt}-{id} is dead (404) — {}", red("✗"), dim(&shown));
+        if title.is_empty() {
+            println!("      {}", yellow("no title to search; fix by hand."));
+            manual += 1;
+            continue;
+        }
+
+        let work = Work {
+            media_type: mt.clone(),
+            title: title.clone(),
+            year: year.clone(),
+            files: Vec::new(),
+            warnings: BTreeSet::new(),
+        };
+        let same = resolve(mt, &work, &mut tmdb);
+        print_candidates(mt, &same);
+
+        // Pick the confident match: the same kind first, else the other kind (a
+        // dead id is often a movie filed as tv, or vice versa).
+        let mut chosen: Option<(String, i64)> =
+            if same.confident { same.id.map(|i| (mt.clone(), i)) } else { None };
+        if chosen.is_none() {
+            let other = if mt == "tv" { "movie" } else { "tv" };
+            let other_res = resolve(other, &work, &mut tmdb);
+            if !other_res.candidates.is_empty() {
+                println!("      {}", dim(&format!("also as {other}:")));
+                print_candidates(other, &other_res);
+            }
+            // Strongest signal: the other kind holds a record with the SAME id —
+            // the right id was filed under the wrong media type. Trust it even
+            // when the filename year is off (release vs. premiere).
+            if let Some(c) = other_res.candidates.iter().find(|c| c.id == *id as i64) {
+                chosen = Some((other.to_string(), c.id));
+            } else if other_res.confident {
+                chosen = other_res.id.map(|i| (other.to_string(), i));
+            }
+        }
+
+        match (&chosen, args.fix) {
+            (Some((nt, nid)), true) => match apply_remap(path, nt, *nid as u64) {
+                Ok(_) => {
+                    let note = if nt != mt { format!(" (type {mt}→{nt})") } else { String::new() };
+                    println!("      {} {mt}-{id} → {nt}-{nid}{note}", green("fixed:"));
+                    fixed += 1;
+                }
+                Err(e) => {
+                    println!("      {} {e}", red("could not fix:"));
+                    manual += 1;
+                }
+            },
+            (Some((nt, nid)), false) => {
+                println!("      {} {nt}-{nid} (re-run with --fix to apply)", green("remap:"));
+                remappable += 1;
+            }
+            (None, _) => {
+                println!("      {}", yellow("no confident match; fix by hand."));
+                manual += 1;
+            }
+        }
+    }
+
+    let plural = |n: usize| if n == 1 { "entry" } else { "entries" };
+    println!();
+    if fixed > 0 {
+        println!("Repaired {} {}.", bold(&fixed.to_string()), plural(fixed));
+        println!("Run `generate` to fetch the new ids into cache/.");
+    }
+    if remappable > 0 {
+        println!(
+            "{} {} have a confident remap — re-run with {} to apply.",
+            bold(&remappable.to_string()),
+            plural(remappable),
+            bold("--fix")
+        );
+    }
+    if manual > 0 {
+        println!("{} {} need manual attention.", bold(&manual.to_string()), plural(manual));
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------------------- //

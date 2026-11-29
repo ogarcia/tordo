@@ -58,6 +58,13 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    /// Repair entries whose TMDB id is dead (HTTP 404, usually a merged record).
+    ///
+    /// Probes only entries without a cached payload (run `generate` first so that
+    /// set is just the dead ids), searches TMDB by the file's title for the
+    /// current id, and reports candidates. `--fix` rewrites the id (and media
+    /// type, when the match is of the other kind) for confident matches.
+    Repair(import::RepairArgs),
 }
 
 fn main() -> Result<()> {
@@ -68,6 +75,7 @@ fn main() -> Result<()> {
         Some(Command::Extract(args)) => import::run_extract(args),
         Some(Command::Merge(args)) => import::run_merge(args),
         Some(Command::CheckCache { strict }) => check_cache(strict),
+        Some(Command::Repair(args)) => import::run_repair(args),
     }
 }
 
@@ -952,7 +960,7 @@ fn default_tmdb_lang(lang: &str) -> String {
 /// Collect every `*.toml` under `dir`, recursively, so content/ can be laid out
 /// however the author likes (flat, or split into tv/ and movies/). The result is
 /// sorted for a stable, reproducible build order.
-fn collect_toml(dir: &Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn collect_toml(dir: &Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(rd) = fs::read_dir(dir) else {
             return;

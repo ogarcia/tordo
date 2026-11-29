@@ -35,9 +35,9 @@ OR; las facetas entre sí siempre con AND.
 
 ## Construir
 
-`tordo` tiene cinco comandos: `generate` (construir el sitio, el que se usa por
-defecto si no indicas ninguno), `import`, `extract`, `merge` y `check-cache` (ver
-más abajo). `cargo run` equivale a `cargo run -- generate`:
+`tordo` tiene seis comandos: `generate` (construir el sitio, el que se usa por
+defecto si no indicas ninguno), `import`, `extract`, `merge`, `check-cache` y
+`repair` (ver más abajo). `cargo run` equivale a `cargo run -- generate`:
 
 ```sh
 export TMDB_READ_TOKEN=...   # token de lectura v4 de TMDB (o TMDB_API_KEY)
@@ -157,6 +157,23 @@ cargo run -- check-cache            # informativo: lista entradas sin caché
 cargo run -- check-cache --strict   # código ≠ 0 si falta alguna
 ```
 
+### Reparar ids de TMDB muertos
+
+Un id de TMDB puede quedar muerto (HTTP 404) cuando el registro se borra o se
+fusiona, o cuando una entrada se fichó con el tipo de medio equivocado.
+`generate` salta esas entradas (y las lista), dejándolas sin cachear. `tordo
+repair` sondea solo las entradas sin caché —así que ejecuta `generate` antes y
+ese conjunto son justo los ids muertos—, busca en TMDB por el título del fichero
+el id vigente (probando también el otro tipo de medio) e informa de los
+candidatos. `--fix` aplica los remapeos con confianza: reescribe el `id` (y el
+`type` cuando el acierto es del otro tipo) y renombra el fichero para que
+coincida, sin pisar una entrada existente.
+
+```sh
+cargo run -- repair                 # informa de ids muertos y su remapeo sugerido
+cargo run -- repair --fix           # aplica los remapeos con confianza y genera
+```
+
 ## Configuración
 
 Copia `config.example.toml` a `config.toml` y pon el `title` del catálogo y el
@@ -168,13 +185,13 @@ del fichero es opcional.
 
 | Variable | Comando | Para qué |
 |---|---|---|
-| `TMDB_READ_TOKEN` | generate, import | token de lectura v4 de TMDB (preferido) |
-| `TMDB_API_KEY` | generate, import | clave de API v3 de TMDB (alternativa) |
-| `CATALOG_DIR` | generate | directorio con `config.toml`, `content/`, `cache/` (por defecto: directorio actual) |
+| `TMDB_READ_TOKEN` | generate, import, repair | token de lectura v4 de TMDB (preferido) |
+| `TMDB_API_KEY` | generate, import, repair | clave de API v3 de TMDB (alternativa) |
+| `CATALOG_DIR` | generate, repair | directorio con `config.toml`, `content/`, `cache/` (por defecto: directorio actual) |
 | `CATALOG_OUT` | generate | directorio de salida del sitio construido (por defecto: `dist`) |
 | `RUCIOD_DB_PATH` | import | ruta explícita a la base de datos Rucio |
 | `RUCIOD_BASE_DIR` | import | directorio base con `rucio.db` (si `RUCIOD_DB_PATH` no está) |
-| `NO_COLOR` / `FORCE_COLOR` | import | desactivar / forzar el color en terminal |
+| `NO_COLOR` / `FORCE_COLOR` | import, repair | desactivar / forzar el color en terminal |
 
 La credencial de TMDB también se puede pasar con `--tmdb-token`/`--tmdb-key`, y la
 base de datos con `--db`. Cuando no se indica ninguna ruta de base de datos (ni
