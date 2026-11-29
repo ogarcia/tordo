@@ -375,6 +375,23 @@ fn tmdb_fetch(
     }
 }
 
+/// TMDB has no record for this id (HTTP 404): the id was deleted or merged on
+/// TMDB's side. A typed error so `generate` can skip the entry instead of
+/// aborting the whole build.
+#[derive(Debug)]
+struct TmdbNotFound {
+    media_type: String,
+    id: u64,
+}
+
+impl std::fmt::Display for TmdbNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TMDB has no {}/{} (HTTP 404)", self.media_type, self.id)
+    }
+}
+
+impl std::error::Error for TmdbNotFound {}
+
 /// One TMDB GET with no caching. Credential: a v4 read access token (Bearer,
 /// preferred) or a v3 API key (query param).
 fn tmdb_get(media_type: &str, id: u64, lang: &str) -> Result<serde_json::Value> {
@@ -392,6 +409,12 @@ fn tmdb_get(media_type: &str, id: u64, lang: &str) -> Result<serde_json::Value> 
         ));
     };
     let resp = req.send()?;
+    if resp.status_code == 404 {
+        return Err(anyhow::Error::new(TmdbNotFound {
+            media_type: media_type.to_string(),
+            id,
+        }));
+    }
     if resp.status_code != 200 {
         return Err(anyhow::anyhow!(
             "TMDB returned HTTP {} for {media_type}/{id}",
@@ -1089,15 +1112,32 @@ fn generate(refresh_all: bool, refresh_live: bool) -> Result<()> {
         CONTENT_DIR
     };
     let mut entries: Vec<(EntryView, Card)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     let total = toml_paths.len();
     for (idx, path) in toml_paths.into_iter().enumerate() {
         let raw: RawEntry = toml::from_str(&fs::read_to_string(&path)?)
             .with_context(|| format!("parsing {}", path.display()))?;
         let slug = path.file_stem().unwrap().to_string_lossy().into_owned();
 
-        let payload =
-            tmdb_fetch(&raw.media_type, raw.id, &tmdb_lang, mode, ttl_secs, &cache_dir, (idx + 1, total))
-                .with_context(|| format!("TMDB data for {slug}"))?;
+        let payload = match tmdb_fetch(
+            &raw.media_type,
+            raw.id,
+            &tmdb_lang,
+            mode,
+            ttl_secs,
+            &cache_dir,
+            (idx + 1, total),
+        ) {
+            Ok(p) => p,
+            // A dead TMDB id (deleted/merged) can't be resolved: warn, skip this
+            // entry, and keep building so one bad ficha never blocks the catalog.
+            Err(e) if e.downcast_ref::<TmdbNotFound>().is_some() => {
+                eprintln!("  warning: skipping {slug}: {e}");
+                skipped.push(slug);
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("TMDB data for {slug}")),
+        };
         let (title, year, overview, poster) = extract(&raw.media_type, &payload);
         let det = details(&raw.media_type, &payload, &title, &locale);
 
@@ -1304,6 +1344,13 @@ fn generate(refresh_all: bool, refresh_live: bool) -> Result<()> {
         eprintln!("note: no entries under {}/ — rendered {EXAMPLES_DIR}/ as a demo", content_dir.display());
     }
     println!("Generated {} entries into {out_dir}/", entries.len());
+    if !skipped.is_empty() {
+        eprintln!(
+            "note: skipped {} entries with no TMDB record (HTTP 404): {}",
+            skipped.len(),
+            skipped.join(", ")
+        );
+    }
     Ok(())
 }
 
