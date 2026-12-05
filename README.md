@@ -1,6 +1,29 @@
-<h1 align="center">Tordo</h1>
-<p align="center"><img src="static/favicon.svg" width="96" alt="Tordo"></p>
-<p align="center"><strong>English</strong> · <a href="README.es.md">Español</a></p>
+<div align="center">
+
+<img src="static/favicon.svg" alt="Tordo" width="128" height="128">
+
+# Tordo
+
+**Your own browsable catalog of films and series linked with [Rucio](https://github.com/ogarcia/rucio)**
+
+*A tidy index of your own catalog — static, local, yours.*
+
+[![Build](https://img.shields.io/github/actions/workflow/status/ogarcia/tordo/container.yml?branch=master&style=for-the-badge&label=build&logo=githubactions&logoColor=white)](https://github.com/ogarcia/tordo/actions/workflows/container.yml)
+[![Container image](https://img.shields.io/badge/image-ghcr.io-2496ed?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/ogarcia/tordo/pkgs/container/tordo)
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-8257e6?style=for-the-badge)](LICENSE)
+<br>
+[![Rust](https://img.shields.io/badge/Rust-static%20binary-e66100?style=for-the-badge&logo=rust&logoColor=white)](#build)
+[![SQLite](https://img.shields.io/badge/SQLite-bundled-003b57?style=for-the-badge&logo=sqlite&logoColor=white)](#importing-from-a-rucio-database)
+[![TMDB](https://img.shields.io/badge/TMDB-metadata-01b4e4?style=for-the-badge&logo=themoviedatabase&logoColor=white)](https://www.themoviedb.org/)
+[![Static HTML](https://img.shields.io/badge/output-static%20HTML-8257e6?style=for-the-badge)](#how-it-works)
+
+[How it works](#how-it-works) · [Build](#build) · [Import](#importing-from-a-rucio-database) · [Container](#container)
+
+**English** · [Español](README.es.md)
+
+</div>
+
+---
 
 Build your own browsable catalog of films and series linked with
 [Rucio](https://github.com/ogarcia/rucio). It is a small static-site generator:

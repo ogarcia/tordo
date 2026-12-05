@@ -2,6 +2,9 @@
 name = "tordo"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0"
+repository = "https://github.com/ogarcia/tordo"
+description = "Static-site generator for a browsable catalog of films and series linked with Rucio"
 
 [dependencies]
 anyhow = "1.0.104"
