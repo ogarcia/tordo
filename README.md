@@ -177,6 +177,10 @@ season. Genuinely conflicting blocks (e.g. two different audio languages) are
 left for manual review, as are blocks that cover the same episodes (a different
 rip). It only regroups links, never drops one. Local only, no TMDB.
 
+`import` and `merge` already run this on the entries they write, so a dangling
+episode is folded in the same pass — you rarely need the command by hand. Use it
+to sweep the whole catalog at once (e.g. after editing entries directly):
+
 ```sh
 cargo run -- consolidate            # fold split releases in place
 cargo run -- consolidate --dry-run  # preview what would change

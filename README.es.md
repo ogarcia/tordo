@@ -191,6 +191,11 @@ distintos) se dejan para revisión manual, igual que los que cubren los mismos
 episodios (otro rip). Solo reagrupa enlaces, nunca descarta ninguno. Local, sin
 TMDB.
 
+`import` y `merge` ya lo aplican a las fichas que escriben, así que un capítulo
+descolgado se pliega en la misma pasada —rara vez hace falta el comando a mano—.
+Úsalo para repasar el catálogo entero de una vez (p. ej. tras editar fichas a
+mano):
+
 ```sh
 cargo run -- consolidate            # une los releases partidos in situ
 cargo run -- consolidate --dry-run  # previsualiza qué cambiaría

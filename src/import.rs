@@ -1923,7 +1923,7 @@ fn build_releases(work: &Work, mode: DateMode) -> Vec<ReleaseOut> {
         (ka.season.unwrap_or(0), res_rank(&ka.resolution), ka.source.clone().unwrap_or_default())
             .cmp(&(kb.season.unwrap_or(0), res_rank(&kb.resolution), kb.source.clone().unwrap_or_default()))
     });
-    entries
+    let mut out: Vec<ReleaseOut> = entries
         .into_iter()
         .map(|(key, mut files)| {
             files.sort_by(|a, b| {
@@ -1950,7 +1950,11 @@ fn build_releases(work: &Work, mode: DateMode) -> Vec<ReleaseOut> {
                 links: files.iter().map(|f| rucio_link(&f.hash, &f.name, f.size)).collect(),
             }
         })
-        .collect()
+        .collect();
+    // Fold any episode split off into its own block by a tagging slip, so a
+    // fresh import produces consolidated entries in one pass.
+    consolidate_releases(&mut out);
+    out
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -2407,6 +2411,12 @@ fn merge_into(releases: &mut Vec<ReleaseOut>, incoming: Vec<ReleaseOut>) -> usiz
             block.links = new_links;
             releases.push(block);
         }
+    }
+    // A new link whose tags differ from its siblings (a mis-tag) lands in a
+    // block of its own above; fold those back in so merge leaves the entry
+    // consolidated in the same pass. Never drops a link; `added` is unaffected.
+    if added > 0 {
+        consolidate_releases(releases);
     }
     added
 }
@@ -3038,7 +3048,10 @@ fn merge_entries(base_dir: &Path, mut others: Vec<((String, i64), String)>, dry_
         let onote = data.note.clone();
         let otags = data.tags.clone();
         let omtype = data.media_type.clone().unwrap_or_else(|| key.0.clone());
-        let incoming: Vec<ReleaseOut> = data.releases.into_iter().map(flatten_release).collect();
+        let mut incoming: Vec<ReleaseOut> = data.releases.into_iter().map(flatten_release).collect();
+        // Consolidate the incoming entry so a brand-new ficha lands tidy; a
+        // merged one is folded again inside merge_into.
+        consolidate_releases(&mut incoming);
 
         if base.ids.contains(&key) {
             // Same entry on both sides: fold the new links into the base entry.
