@@ -35,9 +35,10 @@ OR; las facetas entre sí siempre con AND.
 
 ## Construir
 
-`tordo` tiene seis comandos: `generate` (construir el sitio, el que se usa por
-defecto si no indicas ninguno), `import`, `extract`, `merge`, `check-cache` y
-`repair` (ver más abajo). `cargo run` equivale a `cargo run -- generate`:
+`tordo` tiene siete comandos: `generate` (construir el sitio, el que se usa por
+defecto si no indicas ninguno), `import`, `extract`, `merge`, `check-cache`,
+`repair` y `consolidate` (ver más abajo). `cargo run` equivale a `cargo run --
+generate`:
 
 ```sh
 export TMDB_READ_TOKEN=...   # token de lectura v4 de TMDB (o TMDB_API_KEY)
@@ -174,6 +175,27 @@ cargo run -- repair                 # informa de ids muertos y su remapeo sugeri
 cargo run -- repair --fix           # aplica los remapeos con confianza y genera
 ```
 
+### Consolidar releases partidos
+
+Un mismo rip puede acabar partido en varios bloques `[[releases]]` cuando el
+nombre de un capítulo está tageado distinto que el de sus hermanos —le falta el
+tag de subtítulos, de idioma de audio o de códec que llevan los demás, o lleva
+los mismos tags en otro orden—, así que se queda descolgado en un bloque
+propio. `tordo consolidate` vuelve a unir esos bloques casi idénticos: dentro de
+una temporada y un contenedor agrupa los bloques cuyos tags no entran en
+conflicto (ningún campo con dos valores reales distintos) y cuyos episodios son
+disjuntos, y conserva los metadatos del bloque mayoritario (el que tiene más
+episodios), de modo que un tag suelto mal puesto nunca reetiqueta una temporada
+entera. Los bloques con tags en conflicto real (p. ej. dos idiomas de audio
+distintos) se dejan para revisión manual, igual que los que cubren los mismos
+episodios (otro rip). Solo reagrupa enlaces, nunca descarta ninguno. Local, sin
+TMDB.
+
+```sh
+cargo run -- consolidate            # une los releases partidos in situ
+cargo run -- consolidate --dry-run  # previsualiza qué cambiaría
+```
+
 ## Configuración
 
 Copia `config.example.toml` a `config.toml` y pon el `title` del catálogo y el
@@ -187,11 +209,11 @@ del fichero es opcional.
 |---|---|---|
 | `TMDB_READ_TOKEN` | generate, import, repair | token de lectura v4 de TMDB (preferido) |
 | `TMDB_API_KEY` | generate, import, repair | clave de API v3 de TMDB (alternativa) |
-| `CATALOG_DIR` | generate, repair | directorio con `config.toml`, `content/`, `cache/` (por defecto: directorio actual) |
+| `CATALOG_DIR` | generate, repair, consolidate | directorio con `config.toml`, `content/`, `cache/` (por defecto: directorio actual) |
 | `CATALOG_OUT` | generate | directorio de salida del sitio construido (por defecto: `dist`) |
 | `RUCIOD_DB_PATH` | import | ruta explícita a la base de datos Rucio |
 | `RUCIOD_BASE_DIR` | import | directorio base con `rucio.db` (si `RUCIOD_DB_PATH` no está) |
-| `NO_COLOR` / `FORCE_COLOR` | import, repair | desactivar / forzar el color en terminal |
+| `NO_COLOR` / `FORCE_COLOR` | import, repair, consolidate | desactivar / forzar el color en terminal |
 
 La credencial de TMDB también se puede pasar con `--tmdb-token`/`--tmdb-key`, y la
 base de datos con `--db`. Cuando no se indica ninguna ruta de base de datos (ni

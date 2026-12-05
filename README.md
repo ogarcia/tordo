@@ -32,9 +32,9 @@ together.
 
 ## Build
 
-`tordo` has six commands: `generate` (build the site, the default when none is
-given), `import`, `extract`, `merge`, `check-cache`, and `repair` (see below).
-`cargo run` is `cargo run -- generate`:
+`tordo` has seven commands: `generate` (build the site, the default when none is
+given), `import`, `extract`, `merge`, `check-cache`, `repair`, and `consolidate`
+(see below). `cargo run` is `cargo run -- generate`:
 
 ```sh
 export TMDB_READ_TOKEN=...   # TMDB v4 read access token (or TMDB_API_KEY)
@@ -163,6 +163,25 @@ cargo run -- repair                 # report dead ids and their suggested remap
 cargo run -- repair --fix           # apply the confident remaps, then generate
 ```
 
+### Consolidating split releases
+
+The same rip can end up split across several `[[releases]]` blocks when one
+episode's filename is tagged differently from its siblings — missing the
+subtitle, audio-language or codec tag the rest carry, or carrying the same tags
+in another order — so it dangles in a block of its own. `tordo consolidate`
+folds such near-duplicate blocks back together: within a season and container it
+clusters blocks whose tags do not conflict (no field holds two different real
+values) and whose episodes are disjoint, keeping the metadata of the majority
+block (the one with the most episodes) so a lone mis-tag never relabels a whole
+season. Genuinely conflicting blocks (e.g. two different audio languages) are
+left for manual review, as are blocks that cover the same episodes (a different
+rip). It only regroups links, never drops one. Local only, no TMDB.
+
+```sh
+cargo run -- consolidate            # fold split releases in place
+cargo run -- consolidate --dry-run  # preview what would change
+```
+
 ## Configuration
 
 Copy `config.example.toml` to `config.toml` and set the catalog `title` and the
@@ -175,11 +194,11 @@ stored in config. Everything else in the file is optional.
 |---|---|---|
 | `TMDB_READ_TOKEN` | generate, import, repair | TMDB v4 read token (preferred) |
 | `TMDB_API_KEY` | generate, import, repair | TMDB v3 API key (alternative) |
-| `CATALOG_DIR` | generate, repair | directory holding `config.toml`, `content/`, `cache/` (default: current dir) |
+| `CATALOG_DIR` | generate, repair, consolidate | directory holding `config.toml`, `content/`, `cache/` (default: current dir) |
 | `CATALOG_OUT` | generate | output directory for the built site (default: `dist`) |
 | `RUCIOD_DB_PATH` | import | explicit path to the Rucio database |
 | `RUCIOD_BASE_DIR` | import | base dir holding `rucio.db` (if `RUCIOD_DB_PATH` is unset) |
-| `NO_COLOR` / `FORCE_COLOR` | import, repair | disable / force coloured terminal output |
+| `NO_COLOR` / `FORCE_COLOR` | import, repair, consolidate | disable / force coloured terminal output |
 
 The TMDB credential can also be passed with `--tmdb-token`/`--tmdb-key`, and the
 database with `--db`. When no database path is given (neither `--db` nor these

@@ -192,6 +192,17 @@ pub struct RepairArgs {
     pub fix: bool,
 }
 
+#[derive(Args)]
+pub struct ConsolidateArgs {
+    /// Catalog content directory (default: ask; same resolution as `import`).
+    #[arg(long)]
+    pub content: Option<String>,
+
+    /// Report what would change without writing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// `extract`: group a Rucio DB into works and write a links file (offline, no
 /// TMDB). Reuses the import pipeline via its internal `export` path.
 pub fn run_extract(args: ExtractArgs) -> Result<()> {
@@ -485,6 +496,277 @@ pub fn run_repair(args: RepairArgs) -> Result<()> {
     if manual > 0 {
         println!("{} {} need manual attention.", bold(&manual.to_string()), plural(manual));
     }
+    Ok(())
+}
+
+// --------------------------------------------------------------------------- //
+// Consolidate: fold release blocks that are the same rip split only by a tagging
+// slip — a mis-tagged episode (e.g. one missing the subtitle, audio-codec or
+// source tag its siblings carry) gets its own ReleaseKey and dangles from its
+// season in a block of its own.
+// --------------------------------------------------------------------------- //
+
+/// A release's descriptive attributes, split into scalars (one value) and tag
+/// sets (many). The container is the bucket key, not part of this.
+struct Spec {
+    scalars: [Option<String>; 4], // source, resolution, vcodec, acodec
+    sets: [BTreeSet<String>; 5],  // hdr, audio, subs, audio_description, subtitles_sdh
+}
+
+fn spec_of(r: &ReleaseOut) -> Spec {
+    Spec {
+        scalars: [r.source.clone(), r.resolution.clone(), r.vcodec.clone(), r.acodec.clone()],
+        sets: [
+            r.hdr.iter().cloned().collect(),
+            r.audio.iter().cloned().collect(),
+            r.subs.iter().cloned().collect(),
+            r.audio_desc.iter().cloned().collect(),
+            r.subs_sdh.iter().cloned().collect(),
+        ],
+    }
+}
+
+/// `b` is a refinement of (compatible with) accumulated spec `a`: no scalar
+/// holds two different real values, and every tag set nests (one ⊆ the other).
+/// A missing value (None/∅) is "unknown" and conflicts with nothing.
+fn spec_compatible(a: &Spec, b: &Spec) -> bool {
+    // A missing scalar is "unknown" and conflicts with nothing; only two
+    // different real values clash. Every tag set must nest (one ⊆ the other).
+    let scalars_ok = a.scalars.iter().zip(&b.scalars).all(|pair| match pair {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    });
+    let sets_ok = a.sets.iter().zip(&b.sets).all(|(x, y)| x.is_subset(y) || y.is_subset(x));
+    scalars_ok && sets_ok
+}
+
+/// True when the two specs carry exactly the same tags (order ignored).
+fn spec_equal(a: &Spec, b: &Spec) -> bool {
+    a.scalars == b.scalars && a.sets == b.sets
+}
+
+/// Grow `a` to the most-specific spec compatible with both (fill unknown scalars,
+/// union the tag sets). Used only to track what a cluster has already committed
+/// to, so two stragglers with conflicting tags never land in the same cluster.
+fn spec_absorb(a: &mut Spec, b: &Spec) {
+    for i in 0..4 {
+        if a.scalars[i].is_none() {
+            a.scalars[i] = b.scalars[i].clone();
+        }
+    }
+    for i in 0..5 {
+        for v in &b.sets[i] {
+            a.sets[i].insert(v.clone());
+        }
+    }
+}
+
+/// Fold release blocks that are the same rip, split only because a straggling
+/// episode was tagged differently (missing the subtitle/audio/codec/source tag
+/// its siblings carry, or the same tags in another order). Within a season and
+/// container, blocks are clustered greedily from the largest: a block joins a
+/// cluster when its tags do not CONFLICT with the cluster (no field holds two
+/// different real values) and its episodes are disjoint from it — so it is a
+/// genuine gap-fill, not a second cut of the same episode or a different rip
+/// that happens to be under-tagged. Blocks with genuinely conflicting tags are
+/// left untouched for manual review. The surviving block keeps the metadata of
+/// the MAJORITY block (the cluster seed, with the most episodes), so one lone
+/// mis-tag never relabels a whole season. Movie (season-less) blocks are left as
+/// they are. Returns (blocks removed, episodes rehomed).
+///
+/// Runs passes to a fixpoint: one greedy pass can leave a fold that only becomes
+/// reachable once an earlier cluster has formed, so a single run is complete.
+fn consolidate_releases(releases: &mut Vec<ReleaseOut>) -> (usize, usize) {
+    let (mut blocks, mut eps) = (0usize, 0usize);
+    loop {
+        let (b, e) = consolidate_pass(releases);
+        if b == 0 {
+            break;
+        }
+        blocks += b;
+        eps += e;
+    }
+    (blocks, eps)
+}
+
+fn consolidate_pass(releases: &mut Vec<ReleaseOut>) -> (usize, usize) {
+    // Bucket release indices by (season, container), preserving first-seen order.
+    let mut order: Vec<(Option<i64>, Option<String>)> = Vec::new();
+    let mut buckets: HashMap<(Option<i64>, Option<String>), Vec<usize>> = HashMap::new();
+    for (i, r) in releases.iter().enumerate() {
+        if r.season.is_none() {
+            continue;
+        }
+        let k = (r.season, r.container.clone());
+        if !buckets.contains_key(&k) {
+            order.push(k.clone());
+        }
+        buckets.entry(k).or_default().push(i);
+    }
+
+    let mut folded: HashMap<usize, ReleaseOut> = HashMap::new(); // first index -> merged block
+    let mut drop_idx: BTreeSet<usize> = BTreeSet::new();
+    let mut blocks_removed = 0usize;
+    let mut eps_rehomed = 0usize;
+
+    for k in &order {
+        let idxs = &buckets[k];
+        if idxs.len() < 2 {
+            continue;
+        }
+        // Visit blocks largest-first; the first unused block seeds a cluster and
+        // its metadata wins (the majority).
+        let mut visit: Vec<usize> = (0..idxs.len()).collect();
+        // Largest first (ties keep original order), so the biggest block seeds.
+        visit.sort_by_key(|&a| (std::cmp::Reverse(releases[idxs[a]].links.len()), a));
+        let mut used = vec![false; idxs.len()];
+
+        for &seed in &visit {
+            if used[seed] {
+                continue;
+            }
+            used[seed] = true;
+            let seed_idx = idxs[seed];
+            let mut spec = spec_of(&releases[seed_idx]);
+            let mut eps = episodes_of_links(&releases[seed_idx].links);
+            let mut cluster = vec![seed_idx];
+
+            for &pos in &visit {
+                if used[pos] {
+                    continue;
+                }
+                let r = &releases[idxs[pos]];
+                let rspec = spec_of(r);
+                let addable = if spec_equal(&spec, &rspec) {
+                    true // identical tags: safe to fold regardless of episodes
+                } else {
+                    let reps = episodes_of_links(&r.links);
+                    spec_compatible(&spec, &rspec)
+                        && !eps.is_empty()
+                        && !reps.is_empty()
+                        && eps.is_disjoint(&reps)
+                };
+                if addable {
+                    used[pos] = true;
+                    spec_absorb(&mut spec, &rspec);
+                    eps.extend(episodes_of_links(&r.links));
+                    cluster.push(idxs[pos]);
+                }
+            }
+
+            if cluster.len() < 2 {
+                continue;
+            }
+
+            // Merged block: seed metadata, every member's links (deduped by hash,
+            // episode-sorted), newest date. Emitted at the cluster's first index.
+            let mut merged = releases[seed_idx].clone();
+            let mut have: BTreeSet<String> = BTreeSet::new();
+            let mut links: Vec<String> = Vec::new();
+            for &ci in &cluster {
+                for l in &releases[ci].links {
+                    if have.insert(link_hash(l).unwrap_or_default()) {
+                        links.push(l.clone());
+                    }
+                }
+            }
+            links.sort_by_key(|l| link_sort_key(l));
+            merged.date = cluster.iter().filter_map(|&ci| releases[ci].date.clone()).max();
+            eps_rehomed += links.len().saturating_sub(releases[seed_idx].links.len());
+            merged.links = links;
+
+            blocks_removed += cluster.len() - 1;
+            let first = *cluster.iter().min().unwrap();
+            folded.insert(first, merged);
+            for &ci in &cluster {
+                if ci != first {
+                    drop_idx.insert(ci);
+                }
+            }
+        }
+    }
+
+    if blocks_removed == 0 {
+        return (0, 0);
+    }
+
+    // Rebuild preserving order: the first index of each cluster becomes the
+    // merged block, the rest are dropped, everything else passes through.
+    let mut out: Vec<ReleaseOut> = Vec::with_capacity(releases.len() - blocks_removed);
+    for (i, r) in releases.iter().enumerate() {
+        if let Some(m) = folded.get(&i) {
+            out.push(m.clone());
+        } else if !drop_idx.contains(&i) {
+            out.push(r.clone());
+        }
+    }
+    *releases = out;
+    (blocks_removed, eps_rehomed)
+}
+
+/// `consolidate`: fold dangling release blocks (split only by an audio/subtitle
+/// tag) back together across the catalog. Local only, no TMDB.
+pub fn run_consolidate(args: ConsolidateArgs) -> Result<()> {
+    let content_dir = resolve_content(&args.content)?;
+    let mut fichas = 0usize;
+    let mut total_blocks = 0usize;
+    let mut total_eps = 0usize;
+
+    for path in crate::collect_toml(&content_dir) {
+        let (mtype, id) = match ficha_type_id(&path) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("  {} {e}", red("!"));
+                continue;
+            }
+        };
+        if mtype != "tv" {
+            continue; // only series split by episode; movies have no seasons
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("  {} reading {}: {e}", red("!"), path.display());
+                continue;
+            }
+        };
+        let data: ExEntry = match toml::from_str(&text) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("  {} parsing {}: {e}", red("!"), path.display());
+                continue;
+            }
+        };
+        let note = data.note.clone();
+        let tags = data.tags.clone();
+        let mut releases: Vec<ReleaseOut> = data.releases.into_iter().map(flatten_release).collect();
+
+        let (blocks, eps) = consolidate_releases(&mut releases);
+        if blocks == 0 {
+            continue;
+        }
+        if !args.dry_run {
+            fs::write(&path, render_entry(&mtype, id as i64, &releases, &note, &tags))
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        fichas += 1;
+        total_blocks += blocks;
+        total_eps += eps;
+        println!(
+            "  {} {mtype}-{id}  {}",
+            cyan("~"),
+            dim(&format!("-{blocks} block(s), {eps} episode(s) rehomed"))
+        );
+    }
+
+    println!(
+        "\n{}: {} ficha(s) consolidated, {} block(s) folded, {} episode(s) rehomed{}",
+        bold("consolidate"),
+        cyan(&fichas.to_string()),
+        total_blocks,
+        total_eps,
+        if args.dry_run { dim(" (dry run, nothing written)") } else { String::new() }
+    );
     Ok(())
 }
 

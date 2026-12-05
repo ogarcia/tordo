@@ -65,6 +65,14 @@ enum Command {
     /// current id, and reports candidates. `--fix` rewrites the id (and media
     /// type, when the match is of the other kind) for confident matches.
     Repair(import::RepairArgs),
+    /// Consolidate release blocks split only by an audio/subtitle tag.
+    ///
+    /// A mis-tagged episode (e.g. one missing the subtitle tag its siblings
+    /// carry) gets its own block and dangles from its season. This folds such
+    /// near-duplicate blocks back into one, keeping the majority block's tags,
+    /// and leaves genuinely conflicting blocks for manual review. Local only, no
+    /// TMDB. `--dry-run` previews.
+    Consolidate(import::ConsolidateArgs),
 }
 
 fn main() -> Result<()> {
@@ -76,6 +84,7 @@ fn main() -> Result<()> {
         Some(Command::Merge(args)) => import::run_merge(args),
         Some(Command::CheckCache { strict }) => check_cache(strict),
         Some(Command::Repair(args)) => import::run_repair(args),
+        Some(Command::Consolidate(args)) => import::run_consolidate(args),
     }
 }
 
