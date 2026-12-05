@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -128,6 +129,12 @@ pub struct ImportArgs {
     /// Format of --report: txt (human) or json. Only used with --report.
     #[arg(long, value_enum, default_value = "txt")]
     pub report_format: ReportFormat,
+
+    /// Do not consolidate split release blocks — write the raw grouping. By
+    /// default an episode tagged differently from its siblings is folded back
+    /// into their block as the entry is written.
+    #[arg(long)]
+    pub no_consolidate: bool,
 }
 
 #[derive(Args)]
@@ -226,6 +233,7 @@ pub fn run_extract(args: ExtractArgs) -> Result<()> {
         limit: args.limit,
         report: None,
         report_format: ReportFormat::Txt,
+        no_consolidate: false,
     })
 }
 
@@ -505,6 +513,19 @@ pub fn run_repair(args: RepairArgs) -> Result<()> {
 // source tag its siblings carry) gets its own ReleaseKey and dangles from its
 // season in a block of its own.
 // --------------------------------------------------------------------------- //
+
+/// Whether `import`/`merge` consolidate the entries they write (on by default;
+/// `--no-consolidate` turns it off for one run to keep the raw grouping). The
+/// standalone `consolidate` command ignores this and always folds.
+static CONSOLIDATE: AtomicBool = AtomicBool::new(true);
+
+fn set_consolidate(on: bool) {
+    CONSOLIDATE.store(on, Ordering::Relaxed);
+}
+
+fn consolidate_enabled() -> bool {
+    CONSOLIDATE.load(Ordering::Relaxed)
+}
 
 /// A release's descriptive attributes, split into scalars (one value) and tag
 /// sets (many). The container is the bucket key, not part of this.
@@ -1952,8 +1973,11 @@ fn build_releases(work: &Work, mode: DateMode) -> Vec<ReleaseOut> {
         })
         .collect();
     // Fold any episode split off into its own block by a tagging slip, so a
-    // fresh import produces consolidated entries in one pass.
-    consolidate_releases(&mut out);
+    // fresh import produces consolidated entries in one pass (unless the run
+    // asked for the raw grouping).
+    if consolidate_enabled() {
+        consolidate_releases(&mut out);
+    }
     out
 }
 
@@ -2415,7 +2439,7 @@ fn merge_into(releases: &mut Vec<ReleaseOut>, incoming: Vec<ReleaseOut>) -> usiz
     // A new link whose tags differ from its siblings (a mis-tag) lands in a
     // block of its own above; fold those back in so merge leaves the entry
     // consolidated in the same pass. Never drops a link; `added` is unaffected.
-    if added > 0 {
+    if added > 0 && consolidate_enabled() {
         consolidate_releases(releases);
     }
     added
@@ -2467,6 +2491,7 @@ fn to_file_cache_dir(content: &Option<String>) -> PathBuf {
 }
 
 pub fn run(args: ImportArgs) -> Result<()> {
+    set_consolidate(!args.no_consolidate);
     // Mutually exclusive inputs: --from-links-file reads an already-parsed file,
     // so there is nothing to extract.
     if args.from_links_file.is_some() && args.export.is_some() {
@@ -3001,9 +3026,15 @@ pub struct MergeArgs {
     /// Show what would change, write nothing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Do not consolidate split release blocks in touched entries — fold in the
+    /// new links but leave the raw grouping. By default a new link tagged
+    /// differently from its siblings is merged back into their block.
+    #[arg(long)]
+    pub no_consolidate: bool,
 }
 
 pub fn run_merge(args: MergeArgs) -> Result<()> {
+    set_consolidate(!args.no_consolidate);
     let base_dir = absolute(&args.base);
     let other_input = absolute(&args.other);
 
@@ -3051,7 +3082,9 @@ fn merge_entries(base_dir: &Path, mut others: Vec<((String, i64), String)>, dry_
         let mut incoming: Vec<ReleaseOut> = data.releases.into_iter().map(flatten_release).collect();
         // Consolidate the incoming entry so a brand-new ficha lands tidy; a
         // merged one is folded again inside merge_into.
-        consolidate_releases(&mut incoming);
+        if consolidate_enabled() {
+            consolidate_releases(&mut incoming);
+        }
 
         if base.ids.contains(&key) {
             // Same entry on both sides: fold the new links into the base entry.

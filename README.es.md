@@ -193,7 +193,8 @@ TMDB.
 
 `import` y `merge` ya lo aplican a las fichas que escriben, así que un capítulo
 descolgado se pliega en la misma pasada —rara vez hace falta el comando a mano—.
-Úsalo para repasar el catálogo entero de una vez (p. ej. tras editar fichas a
+Pásales `--no-consolidate` para omitirlo y conservar la agrupación cruda. Usa el
+comando para repasar el catálogo entero de una vez (p. ej. tras editar fichas a
 mano):
 
 ```sh
