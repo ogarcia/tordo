@@ -3,12 +3,25 @@ name: Container
 on:
   push:
     branches: [master]
-    # Bare semver tags: 0.1.0, 1.2.3-rc1 (no "v" prefix).
+    # Bare semver tags: 0.1.0, 1.2.3-rc1 (no "v" prefix). Path filters are not
+    # evaluated for tag pushes, so a release tag always builds regardless of the
+    # allowlist below.
     tags: ["[0-9]*"]
-    paths-ignore:
-      - "README.md"
-      - "README.es.md"
-      - "LICENSE"
+    # On a branch push, build only when a real build input changes (same
+    # allowlist as pull_request); docs like README/LICENSE never trigger it.
+    paths:
+      - "Containerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "templates/**"
+      - "static/**"
+      - "i18n/**"
+      - "examples/**"
+      - "config.example.toml"
+      - "versions.env"
+      - ".github/workflows/container.yml"
   pull_request:
     paths:
       - "Containerfile"
