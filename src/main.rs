@@ -1185,7 +1185,11 @@ fn generate(refresh_all: bool, refresh_live: bool) -> Result<()> {
             .max()
             .unwrap_or_default();
 
-        let releases = raw.releases.into_iter().map(release_view).collect();
+        // Newest release first on the page; undated releases sort last. The
+        // sort is stable, so releases sharing a date keep their file order.
+        let mut releases: Vec<ReleaseView> =
+            raw.releases.into_iter().map(release_view).collect();
+        releases.sort_by(|a, b| b.date.cmp(&a.date));
         let note_html = raw.note.as_deref().map(md).unwrap_or_default();
 
         // Navigable tags: the entry's own manual tags first, then the TMDB
