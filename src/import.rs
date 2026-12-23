@@ -936,10 +936,19 @@ fn absolute(p: &str) -> PathBuf {
 
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "avi", "mpg", "mpeg", "m4v"];
 
-static EP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^0-9a-z])(?:s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{2,3}))").unwrap());
+// Episode markers, tried in order: `T2x18` (season-prefixed, as some rips write
+// it), `s01e02`, then plain `1x05`. The `t` branch is matched first so the
+// season digit is not mistaken for the leading boundary of a bare `NxNN`.
+static EP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:^|[^0-9a-z])t(\d{1,2})x(\d{2,3})|(?:^|[^0-9a-z])s(\d{1,2})e(\d{1,3})|(?:^|[^0-9a-z])(\d{1,2})x(\d{2,3}))",
+    )
+    .unwrap()
+});
 static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(((?:19|20)\d{2})\)").unwrap());
-static TN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^T(\d{1,2})$").unwrap());
+// A season folder: `Temporada 1`, `Temp 1`, `Season 1`, `T1`, `T 1`.
+static SEASON_DIR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:temporada|temp|season|t)\s*(\d{1,2})$").unwrap());
 static RES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p)\b").unwrap());
 static YEAR_END_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)\s*$").unwrap());
 static PARENS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\([^)]*\)").unwrap());
@@ -1057,11 +1066,13 @@ fn episode_of(name: &str) -> (Option<i64>, Option<i64>) {
     let Some(c) = EP_RE.captures(name) else {
         return (None, None);
     };
-    if let Some(s) = c.get(1) {
-        (Some(s.as_str().parse().unwrap()), Some(c[2].parse().unwrap()))
-    } else {
-        (Some(c[3].parse().unwrap()), Some(c[4].parse().unwrap()))
+    // Group pairs match the EP_RE alternatives in order: TxNN, sNNeNN, NxNN.
+    for (s, e) in [(1usize, 2usize), (3, 4), (5, 6)] {
+        if let Some(sm) = c.get(s) {
+            return (Some(sm.as_str().parse().unwrap()), Some(c[e].parse().unwrap()));
+        }
     }
+    (None, None)
 }
 
 fn clean_title(raw: &str) -> String {
@@ -1069,6 +1080,46 @@ fn clean_title(raw: &str) -> String {
     let t = WS_RE.replace_all(&t, " ");
     let t = t.trim_matches([' ', '-', ',', '.']);
     Regex::new(r"\s*-\s*$").unwrap().replace(t, "").trim().to_string()
+}
+
+// A token that cut_tech's boundary-anchored patterns miss because the source
+// folder glues release tags together: a resolution-shaped token (`1080px264`,
+// `720p`), a bare codec (`x265`), or an upper-case source/platform code.
+static RES_SHAPED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\d{3,4}p").unwrap());
+static CODEC_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[xh]26[45]$").unwrap());
+static PLATFORM_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)web|amzn|dsnp|hmax|atvp|hulu|hdtv|dvb|bluray|blu-ray|hdrip|dvdrip").unwrap());
+static SEASON_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}-\d{1,2}$").unwrap());
+// Short platform/source codes written as a whole token (too short for the
+// upper-case-count rule). Matched case-insensitively against the exact token.
+const PLATFORM_CODES: &[&str] = &[
+    "nf", "hd", "sd", "uhd", "filmin", "max", "sky", "movistar", "atresplayer", "atvp", "dsnp", "amzn", "hmax",
+];
+
+/// Drop a trailing run of release/platform tokens a show folder carries: a
+/// resolution-shaped token (`1080px264`), a bare codec (`x265`), a season range
+/// (`1-4`), a known short platform code (`NF`, `HD`), or an upper-case-dominant
+/// token with a source word (`AMZNWEBDL`). Only the tail is trimmed and never to
+/// empty, so a code that is itself a title word (`Sky Rojo`, `Max Headroom`) is
+/// kept when it is not a trailing tag.
+fn drop_tech_tail(s: &str) -> String {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    let mut keep = toks.len();
+    while keep > 1 {
+        let tk = toks[keep - 1];
+        let uppers = tk.chars().filter(|c| c.is_ascii_uppercase()).count();
+        let is_tech = RES_SHAPED_RE.is_match(tk)
+            || CODEC_TOKEN_RE.is_match(tk)
+            || SEASON_RANGE_RE.is_match(tk)
+            || PLATFORM_CODES.iter().any(|c| tk.eq_ignore_ascii_case(c))
+            || (uppers >= 3 && PLATFORM_WORD_RE.is_match(tk));
+        if is_tech {
+            keep -= 1;
+        } else {
+            break;
+        }
+    }
+    toks[..keep].join(" ")
 }
 
 fn cut_tech(seg: &str, hard: bool) -> String {
@@ -1353,7 +1404,9 @@ fn load_works_file(path: &str, linked: &BTreeSet<String>) -> Result<Vec<Work>> {
 type Row = (String, String, i64, String, i64); // hash, name, size, path, added_at
 
 fn path_parts(path: &str) -> Vec<String> {
-    path.split('/').filter(|p| !p.is_empty()).map(|s| s.to_string()).collect()
+    // Split on both separators: a Rucio daemon on Windows stores backslash paths
+    // (e.g. `M:\Series AB\Show\Temporada 1\ep.mkv`), and a POSIX one slashes.
+    path.split(['/', '\\']).filter(|p| !p.is_empty()).map(|s| s.to_string()).collect()
 }
 
 fn norm_comp(s: &str) -> String {
@@ -1454,16 +1507,30 @@ fn build_works(rows: &[Row], linked: &BTreeSet<String>, overrides: &[(Vec<String
             if let Some(ki) = kw_idx {
                 if ki + 1 <= parts.len().saturating_sub(2) {
                     show = Some(parts[ki + 1].clone());
-                    if ki + 2 <= parts.len().saturating_sub(2) {
-                        if let Some(c) = TN_RE.captures(&parts[ki + 2]) {
+                    // Season from any folder between the show and the file: the
+                    // layout is `Show\Temporada N\ep` but a quality subfolder
+                    // (`Show\x265\Temporada N\ep`) may sit in between. A named
+                    // season folder is authoritative over the filename.
+                    for comp in &parts[ki + 2..parts.len().saturating_sub(1)] {
+                        if let Some(c) = SEASON_DIR_RE.captures(comp) {
                             season = Some(c[1].parse().unwrap());
+                            break;
                         }
                     }
                 }
             }
             if let Some(show) = show {
-                let yr = YEAR_END_RE.captures(&show).map(|c| c[1].to_string());
-                let t = clean_title(&Regex::new(r"\s*\(\d{4}\)\s*$").unwrap().replace(&show, ""));
+                // Show folders carry release tags (`Show WEB-DL 1080p x265 [ES]`):
+                // drop them so the title is searchable on TMDB.
+                let show = show.trim_start_matches(['#', ' ']);
+                let yr = YEAR_RE
+                    .captures(show)
+                    .or_else(|| YEAR_END_RE.captures(show))
+                    .map(|c| c[1].to_string());
+                let base = cut_tech(show, true);
+                let base = drop_tech_tail(&base);
+                let base = Regex::new(r"(?i)\s+T\d+\s*$").unwrap().replace(&base, "");
+                let t = clean_title(&base);
                 let n = norm_title(&t);
                 key = format!("tv\t{}", if n.is_empty() { format!("folder:{}", parts[..parts.len() - 1].join("/")) } else { n });
                 (media_type, title, year) = ("tv", t, yr);
